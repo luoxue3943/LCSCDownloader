@@ -1,23 +1,27 @@
-//! 将统一器件模型写为 Altium ASCII 原理图与 PCB 文档。 / Write unified component models as Altium ASCII schematic and PCB documents.
+//! 将统一器件模型写为 Altium 原生二进制文档。 / Write unified component models as native Altium binary documents.
+mod layout;
+pub(crate) mod native;
 mod pcb;
+mod pcb_read;
 mod sch;
 
 use crate::model::{Component, Point, Segment};
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 
-pub struct Documents {
-    pub schematic: Vec<u8>,
-    pub pcb: Vec<u8>,
+// 布局更新时递增此版本，使旧文档重新生成并继续复用有效 STEP。 / Increment this version when layouts change so legacy documents are regenerated while valid STEP files are reused.
+pub(crate) const LAYOUT_VERSION: &str = "3";
+
+/// 单独生成原理图，保留源器件的引脚与焊盘一致性检查。 / Render a schematic independently while retaining source pin-to-pad consistency checks.
+pub fn render_schematic(component: &Component) -> Result<Vec<u8>> {
+    component.check()?;
+    sch::render(component)
 }
 
-/// 校验器件模型并生成配套的原理图与 PCB 文档字节。 / Validate the component model and render paired schematic and PCB document bytes.
-pub fn render(component: &Component) -> Result<Documents> {
+/// 单独生成 PCB，保留源器件的引脚与焊盘一致性检查。 / Render a PCB independently while retaining source pin-to-pad consistency checks.
+pub fn render_pcb(component: &Component) -> Result<Vec<u8>> {
     component.check()?;
-    Ok(Documents {
-        schematic: sch::render(component)?,
-        pcb: pcb::render(component)?,
-    })
+    pcb::render(component)
 }
 
 /// 从种子摘要派生可复现的八字母标识符。 / Derive a reproducible eight-letter identifier from the seed digest.

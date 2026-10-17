@@ -1,5 +1,6 @@
 //! 统一二维器件模型；原理图坐标以 10 mil 为单位，PCB 坐标以 mil 为单位。 / Unified 2D component model; schematic coordinates use 10 mil units and PCB coordinates use mil.
 use anyhow::{Result, ensure};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Point {
@@ -160,6 +161,8 @@ pub struct Pad {
     pub mask_bottom: f64,
     pub paste_top: f64,
     pub paste_bottom: f64,
+    pub mask_manual: bool,
+    pub paste_manual: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Component {
@@ -167,6 +170,8 @@ pub struct Component {
     pub model: String,
     pub description: String,
     pub designator: String,
+    pub footprint: String,
+    pub parameters: BTreeMap<String, String>,
     pub source_license: String,
     pub parts: Vec<SymbolPart>,
     pub pads: Vec<Pad>,
@@ -180,6 +185,7 @@ impl Component {
 
     /// 要求器件包含引脚与焊盘，并核对两者的非空编号集合。 / Require pins and pads and verify their nonempty identifier sets match.
     pub fn check(&self) -> Result<()> {
+        ensure!(!self.footprint.trim().is_empty(), "器件缺少实际封装名称");
         ensure!(
             !self.parts.is_empty() && self.pin_count() > 0,
             "原理图没有可用引脚"

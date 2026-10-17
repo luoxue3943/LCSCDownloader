@@ -153,6 +153,6 @@ pub(super) fn parse_product(payload: &Value, id: &str) -> Result<Value> {
             .to_owned()
     };
     Ok(
-        json!({"id":id,"device_uuid":item["uuid"],"model":model,"description":item["description"],"attributes":item["attributes"],"symbol":{"uuid":uuid("symbol","Symbol")},"footprint":{"uuid":uuid("footprint","Footprint")}}),
+        json!({"id":id,"device_uuid":item["uuid"],"model":model,"description":item["description"],"attributes":item["attributes"],"symbol":{"uuid":uuid("symbol","Symbol")},"footprint":{"uuid":uuid("footprint","Footprint"),"name":item["footprint"]["display_title"].as_str().or_else(|| item["footprint"]["title"].as_str()).unwrap_or_default()}}),
     )
 }

@@ -7,12 +7,40 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DownloadFormats {
+    pub schematic: bool,
+    pub pcb: bool,
+    pub step: bool,
+}
+
+impl DownloadFormats {
+    /// 至少选择一种输出后才允许启动任务，避免空任务被记为成功。 / Require at least one output so an empty request cannot count as successful.
+    pub fn any(self) -> bool {
+        self.schematic || self.pcb || self.step
+    }
+}
+
+impl Default for DownloadFormats {
+    /// 默认全选以兼容升级前固定下载三种文件的行为。 / Select all formats by default to preserve the previous three-format behavior.
+    fn default() -> Self {
+        Self {
+            schematic: true,
+            pcb: true,
+            step: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Settings {
     #[serde(alias = "DownloadDirectory")]
     pub download_directory: PathBuf,
     #[serde(default = "default_parallel", alias = "Parallel")]
     pub parallel: usize,
+    #[serde(default)]
+    pub formats: DownloadFormats,
 }
 
 /// 为未配置并发数的设置提供默认值二。 / Supply a concurrency default of two when no value is configured.
@@ -27,6 +55,7 @@ impl Default for Settings {
             download_directory: dirs::download_dir()
                 .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("Downloads")),
             parallel: default_parallel(),
+            formats: DownloadFormats::default(),
         }
     }
 }
@@ -59,6 +88,6 @@ pub fn save(path: &Path, settings: &Settings) -> Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(&serde_json::to_vec_pretty(settings)?)?;
     temporary.as_file().sync_all()?;
-    temporary.persist(path).context("保存下载位置失败")?;
+    temporary.persist(path).context("保存配置失败")?;
     Ok(())
 }

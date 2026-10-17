@@ -2,7 +2,7 @@
 use crate::model::*;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 // 源库坐标舍入可能产生亚微米孔偏移，仅在 0.01 mil（0.254 μm）内按居中孔导出。 / Source-coordinate rounding may introduce submicron hole offsets; export centered holes only within 0.01 mil (0.254 μm).
 const HOLE_CENTER_TOLERANCE_MIL: f64 = 0.01;
@@ -178,22 +178,74 @@ fn layer(code: i64) -> Result<&'static str> {
         7 => "TOPPASTE",
         8 => "BOTTOMPASTE",
         12 => "MULTILAYER",
-        13 => "MECHANICAL1",
-        48 => "MECHANICAL2",
-        49 => "MECHANICAL3",
-        50 => "MECHANICAL4",
-        51 => "MECHANICAL5",
-        9 => "MECHANICAL6",
-        10 => "MECHANICAL7",
-        14 => "MECHANICAL8",
-        11 => "MECHANICAL9",
+        11 | 14 => "MECHANICAL1",
+        13 => "MECHANICAL2",
+        9 => "MECHANICAL3",
+        10 => "MECHANICAL4",
+        52 => "MECHANICAL5",
+        48 => "MECHANICAL6",
+        51 => "MECHANICAL7",
+        49 => "MECHANICAL8",
+        50 => "MECHANICAL9",
         56 => "DRILLDRAWING",
         _ => bail!("尚不支持源图层 {code} 的转换"),
     })
 }
 
+/// 保留供应商及器件参数，排除用于资源定位的 UUID 和界面控制字段。 / Preserve supplier and component parameters while excluding resource UUIDs and UI control fields.
+fn parameters(product: &Value) -> BTreeMap<String, String> {
+    let mut parameters = BTreeMap::new();
+    let Some(attributes) = product["attributes"].as_object() else {
+        return parameters;
+    };
+    for (name, value) in attributes {
+        if [
+            "Symbol",
+            "Footprint",
+            "Designator",
+            "3D Model",
+            "3D Model Title",
+            "3D Model Transform",
+            "Name",
+            "Add into BOM",
+            "Convert to PCB",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+        {
+            continue;
+        }
+        let value = match value {
+            Value::String(value) => value.trim().to_owned(),
+            Value::Number(_) | Value::Bool(_) => value.to_string(),
+            _ => continue,
+        };
+        if !value.is_empty() {
+            parameters.insert(name.clone(), value);
+        }
+    }
+    parameters
+}
+
 /// 关联产品、符号和封装数据，构建并校验统一器件模型。 / Combine product, symbol, and footprint data into a validated component model.
 pub fn convert(product: &Value, symbol: &Value, footprint: &Value) -> Result<Component> {
+    let footprint_metadata = footprint.get("result").unwrap_or(footprint);
+    let footprint_name = footprint_metadata["display_title"]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| {
+            footprint_metadata["title"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+        })
+        .or_else(|| {
+            product["footprint"]["name"]
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+        })
+        .context("封装资源没有实际名称")?
+        .trim()
+        .to_owned();
     let symbol = rows(symbol, "SYMBOL")?;
     let footprint = rows(footprint, "FOOTPRINT")?;
     let mut component = Component {
@@ -203,12 +255,26 @@ pub fn convert(product: &Value, symbol: &Value, footprint: &Value) -> Result<Com
         designator: product["attributes"]["Designator"]
             .as_str()
             .unwrap_or("U?")
-            .replace('?', "1"),
+            .to_owned(),
+        footprint: footprint_name,
+        parameters: parameters(product),
         source_license: String::new(),
         parts: Vec::new(),
         pads: Vec::new(),
         graphics: Vec::new(),
     };
+    if let Some(name) = symbol
+        .iter()
+        .find(|row| {
+            text(row, 0) == "ATTR"
+                && text(row, 2).is_empty()
+                && text(row, 3).eq_ignore_ascii_case("Symbol")
+        })
+        .map(|row| text(row, 4))
+        .filter(|name| !name.trim().is_empty())
+    {
+        component.parameters.insert("Symbol".into(), name.into());
+    }
     // 先索引分离存储的属性行，防止属性位置影响引脚元数据关联。 / Index separately stored attributes first so their positions do not affect pin metadata resolution.
     let mut attrs: HashMap<&str, HashMap<&str, &Vec<Value>>> = HashMap::new();
     for row in &symbol {
@@ -406,7 +472,7 @@ pub fn convert(product: &Value, symbol: &Value, footprint: &Value) -> Result<Com
                     hole == 0.0
                         || optional_num(row, 12, 0.0).hypot(optional_num(row, 13, 0.0))
                             <= HOLE_CENTER_TOLERANCE_MIL,
-                    "钻孔偏移超过 0.01 mil，当前 ASCII 导出尚不支持此偏心钻孔"
+                    "钻孔偏移超过 0.01 mil，当前导出尚不支持此偏心钻孔"
                 );
                 let pad_layer = layer(num(row, 4)? as i64)?;
                 ensure!(
@@ -435,10 +501,19 @@ pub fn convert(product: &Value, symbol: &Value, footprint: &Value) -> Result<Com
                     slot,
                     hole_rotation: optional_num(row, 14, 0.0),
                     plated: optional_num(row, 15, 1.0) != 0.0,
-                    mask_top: optional_num(row, 17, 0.0),
-                    mask_bottom: optional_num(row, 18, 0.0),
+                    // 空值表示使用规则，2 mil 与 EDA 导出样本的阻焊默认值一致。 / Null values select rules, with a 2 mil solder-mask default matching the EDA export sample.
+                    mask_top: optional_num(row, 17, 2.0),
+                    mask_bottom: optional_num(row, 18, 2.0),
                     paste_top: optional_num(row, 19, 0.0),
                     paste_bottom: optional_num(row, 20, 0.0),
+                    mask_manual: row
+                        .get(if pad_layer == "BOTTOM" { 18 } else { 17 })
+                        .and_then(Value::as_f64)
+                        .is_some(),
+                    paste_manual: row
+                        .get(if pad_layer == "BOTTOM" { 20 } else { 19 })
+                        .and_then(Value::as_f64)
+                        .is_some(),
                 });
             }
             "POLY" | "FILL" => {

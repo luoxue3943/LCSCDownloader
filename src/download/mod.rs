@@ -1,11 +1,12 @@
-//! 执行可取消批次，每个器件发布两份 Doc 及上游提供的 STEP 模型。 / Run cancellable batches and publish two Doc files plus the STEP model supplied upstream for each component.
+//! 执行可取消批次，按选择发布 Doc 与官方 STEP，保留已有的其他文件。 / Run cancellable batches that publish selected Docs and official STEP while preserving other existing files.
 mod client;
 mod files;
 mod step;
 
 use crate::{
+    config::DownloadFormats,
     input::safe_name,
-    validation::{validate_complete, validate_documents},
+    validation::{validate_pcb, validate_schematic, validate_selected, validate_step},
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -28,16 +29,18 @@ pub fn output_directory(base: &Path) -> PathBuf {
 pub enum StepStatus {
     #[default]
     Pending,
+    NotSelected,
     Ready,
     Missing,
     Failed,
 }
 
 impl StepStatus {
-    /// 区分尚未处理、下载完成、上游未提供和请求失败，避免把缺少模型误报为成功下载。 / Distinguish pending, downloaded, absent upstream, and failed states without misreporting a missing model as downloaded.
+    /// 区分未选、待处理、完成、无模型与失败，避免把未请求或缺少模型误报为下载成功。 / Distinguish unselected, pending, ready, absent, and failed states without misreporting an unrequested or missing model as downloaded.
     pub fn label(self) -> &'static str {
         match self {
             Self::Pending => "—",
+            Self::NotSelected => "未选择",
             Self::Ready => "完成",
             Self::Missing => "无模型",
             Self::Failed => "失败",
@@ -50,6 +53,7 @@ pub struct DownloadRequest {
     pub ids: Vec<String>,
     pub directory: PathBuf,
     pub parallel: usize,
+    pub formats: DownloadFormats,
 }
 #[derive(Clone, Debug)]
 pub struct DownloadEvent {
@@ -59,6 +63,7 @@ pub struct DownloadEvent {
     /// 完成标记的顺序固定为 PcbDoc、SchDoc，与界面列对应。 / Completion flags follow the fixed PcbDoc, SchDoc order used by the UI columns.
     pub files: [bool; 2],
     pub step: StepStatus,
+    pub formats: DownloadFormats,
     /// 每个唯一器件仅报告一次终态，避免界面重复累计完成数。 / Report one terminal event per unique component to prevent duplicate completion counts in the UI.
     pub finished: bool,
     pub success: bool,
@@ -69,13 +74,18 @@ pub struct DownloadEvent {
 }
 impl DownloadEvent {
     /// 为指定器件创建尚未完成的等待事件。 / Create a pending, unfinished event for the given component.
-    fn new(id: String) -> Self {
+    fn new(id: String, formats: DownloadFormats) -> Self {
         Self {
             id,
             model: None,
             status: "等待下载".into(),
             files: [false; 2],
-            step: StepStatus::Pending,
+            step: if formats.step {
+                StepStatus::Pending
+            } else {
+                StepStatus::NotSelected
+            },
+            formats,
             finished: false,
             success: false,
             skipped: false,
@@ -98,6 +108,8 @@ pub async fn run(
     cancel: CancellationToken,
 ) -> Result<()> {
     validate_ids(&request.ids)?;
+    ensure!(request.formats.any(), "请至少选择一种下载类型");
+    let formats = request.formats;
     let directory = output_directory(&request.directory);
     std::fs::create_dir_all(&directory).context("创建下载目录失败")?;
     let root = std::fs::canonicalize(directory)?;
@@ -114,7 +126,7 @@ pub async fn run(
             cancel.clone(),
         );
         jobs.spawn(async move {
-            let mut event = DownloadEvent::new(id);
+            let mut event = DownloadEvent::new(id, formats);
             let permit = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => None,
@@ -167,10 +179,10 @@ pub async fn run(
     Ok(())
 }
 
-/// 复用已校验文档并补齐 STEP；模型请求失败时保留两份 Doc 供单独重试。 / Reuse validated documents and add STEP, retaining both Doc files for retry if the model request fails.
+/// 仅补齐选中的文件，独立处理 STEP，并在发布时保留既有的其他输出。 / Complete only selected files, handle STEP independently, and preserve other existing output when publishing.
 async fn one(
     client: &client::Client,
-    root: &std::path::Path,
+    root: &Path,
     event: &mut DownloadEvent,
     tx: &Sender<DownloadEvent>,
     cancel: &CancellationToken,
@@ -180,75 +192,129 @@ async fn one(
     let model = product["model"].as_str().context("没有型号")?;
     let name = safe_name(model)?;
     event.model = Some(model.to_owned());
+    let formats = event.formats;
     let destination = root.join(format!("{}_{}", event.id, name));
-    let existing =
-        destination.exists() && validate_complete(&destination, &name, &event.id).is_ok();
-    if existing && destination.join(format!("{name}.step")).is_file() {
-        event.files = [true; 2];
-        event.step = StepStatus::Ready;
-        event.folder = Some(destination);
-        event.skipped = true;
-        event.status = "已完整，跳过".into();
-        return Ok(());
-    }
-    let documents = if existing {
-        event.files = [true; 2];
-        event.folder = Some(destination.clone());
-        crate::altium::Documents {
-            schematic: std::fs::read(destination.join(format!("{name}.SchDoc")))?,
-            pcb: std::fs::read(destination.join(format!("{name}.PcbDoc")))?,
-        }
-    } else {
-        event.report("获取符号与封装", tx);
-        let mut component = client.component(&product).await?;
-        // 文档内型号与安全文件名保持一致，以满足后续身份校验。 / Keep internal model names consistent with safe filenames for subsequent identity validation.
-        component.model = name.clone();
-        event.report("生成 SchDoc / PcbDoc", tx);
-        crate::altium::render(&component)?
-    };
-    validate_documents(&documents.schematic, &documents.pcb, &name, &event.id)?;
-    event.report("获取 STEP 三维模型", tx);
-    let step = step::download(client, &product).await;
-    event.step = match &step {
-        Ok(Some(_)) => StepStatus::Pending,
-        Ok(None) => StepStatus::Missing,
-        Err(_) => StepStatus::Failed,
-    };
-    if existing && !matches!(step, Ok(Some(_))) {
-        return match step {
-            Ok(None) => {
-                event.skipped = true;
-                event.status = "已完整，跳过（无 STEP 模型）".into();
-                Ok(())
-            }
-            Err(error) => Err(error.context("Doc 已保存，STEP 下载失败")),
-            Ok(Some(_)) => unreachable!(),
-        };
-    }
-    ensure!(!cancel.is_cancelled(), "已取消");
-    // 文档与有效模型先在同一文件系统暂存，检查完成后再替换输出目录。 / Stage documents and any valid model on the same filesystem before checking and replacing the output directory.
     let staging = tempfile::Builder::new()
         .prefix(".lcsc-tmp-")
         .tempdir_in(root)?;
     let ready = staging.path().join("ready");
     std::fs::create_dir(&ready)?;
-    std::fs::write(ready.join(format!("{name}.SchDoc")), documents.schematic)?;
-    std::fs::write(ready.join(format!("{name}.PcbDoc")), documents.pcb)?;
-    if let Ok(Some(bytes)) = &step {
-        std::fs::write(ready.join(format!("{name}.step")), bytes)?;
+    files::stage_existing(&destination, &ready)?;
+    let mut schematic = formats
+        .schematic
+        .then(|| std::fs::read(ready.join(format!("{name}.SchDoc"))).ok())
+        .flatten()
+        .filter(|bytes| validate_schematic(bytes, &name, &event.id).is_ok());
+    let mut pcb = formats
+        .pcb
+        .then(|| std::fs::read(ready.join(format!("{name}.PcbDoc"))).ok())
+        .flatten()
+        .filter(|bytes| validate_pcb(bytes, &event.id).is_ok());
+    if validate_selected(schematic.as_deref(), pcb.as_deref(), &name, &event.id).is_err() {
+        schematic = None;
+        pcb = None;
     }
-    event.report("校验下载文件", tx);
-    validate_complete(&ready, &name, &event.id)?;
-    ensure!(!cancel.is_cancelled(), "已取消");
-    event.report("保存文件", tx);
-    files::publish(&ready, &destination, root)?;
-    event.files = [true; 2];
-    if matches!(step, Ok(Some(_))) {
+    event.files = [pcb.is_some(), schematic.is_some()];
+    if event.files.iter().any(|complete| *complete) {
+        event.folder = Some(destination.clone());
+    }
+    let need_schematic = formats.schematic && schematic.is_none();
+    let need_pcb = formats.pcb && pcb.is_none();
+    let mut changed = need_schematic || need_pcb;
+    if changed {
+        event.report("获取符号与封装", tx);
+        let mut component = client.component(&product).await?;
+        // 两类 Doc 共享源编号校验，但只调用选中文件的写入器；STEP 不依赖二维转换。 / Docs share source identifier checks but invoke only selected writers; STEP does not depend on 2D conversion.
+        component.model = name.clone();
+        if need_schematic {
+            event.report("生成 SchDoc", tx);
+            schematic = Some(crate::altium::render_schematic(&component)?);
+        }
+        if need_pcb {
+            event.report("生成 PcbDoc", tx);
+            pcb = Some(crate::altium::render_pcb(&component)?);
+        }
+    }
+    validate_selected(schematic.as_deref(), pcb.as_deref(), &name, &event.id)?;
+    let cached_step = if formats.step {
+        std::fs::read(ready.join(format!("{name}.step")))
+            .ok()
+            .filter(|bytes| validate_step(bytes).is_ok())
+    } else {
+        None
+    };
+    let step = if !formats.step {
+        Ok(None)
+    } else if let Some(bytes) = cached_step {
         event.step = StepStatus::Ready;
+        event.folder = Some(destination.clone());
+        Ok(Some(bytes))
+    } else {
+        event.report("获取 STEP 三维模型", tx);
+        let result = step::download(client, &product).await;
+        event.step = match &result {
+            Ok(Some(_)) => {
+                changed = true;
+                StepStatus::Pending
+            }
+            Ok(None) => StepStatus::Missing,
+            Err(_) => StepStatus::Failed,
+        };
+        result
+    };
+    // 没有任何输出的 STEP 单选任务不创建空器件目录，也不记作下载成功。 / A STEP-only request with no output neither creates an empty component directory nor counts as successful.
+    if formats.step && !formats.schematic && !formats.pcb && matches!(step, Ok(None)) {
+        bail!("该器件上游未提供 STEP 模型");
     }
-    event.folder = Some(destination);
+    ensure!(!cancel.is_cancelled(), "已取消");
+    if changed {
+        if let Some(bytes) = &schematic {
+            std::fs::write(ready.join(format!("{name}.SchDoc")), bytes)?;
+        }
+        if let Some(bytes) = &pcb {
+            std::fs::write(ready.join(format!("{name}.PcbDoc")), bytes)?;
+        }
+        if let Ok(Some(bytes)) = &step {
+            std::fs::write(ready.join(format!("{name}.step")), bytes)?;
+        }
+        event.report("校验下载文件", tx);
+        let saved_schematic = formats
+            .schematic
+            .then(|| std::fs::read(ready.join(format!("{name}.SchDoc"))))
+            .transpose()?;
+        let saved_pcb = formats
+            .pcb
+            .then(|| std::fs::read(ready.join(format!("{name}.PcbDoc"))))
+            .transpose()?;
+        validate_selected(
+            saved_schematic.as_deref(),
+            saved_pcb.as_deref(),
+            &name,
+            &event.id,
+        )?;
+        if matches!(step, Ok(Some(_))) {
+            validate_step(&std::fs::read(ready.join(format!("{name}.step")))?)?;
+        }
+        ensure!(!cancel.is_cancelled(), "已取消");
+        event.report("保存文件", tx);
+        files::publish(&ready, &destination, root)?;
+        event.files = [formats.pcb, formats.schematic];
+        if matches!(step, Ok(Some(_))) {
+            event.step = StepStatus::Ready;
+        }
+        event.folder = Some(destination);
+    }
     if let Err(error) = step {
-        return Err(error.context("Doc 已保存，STEP 下载失败"));
+        return Err(error.context("STEP 下载失败，已完成的文件予以保留"));
+    }
+    if !changed {
+        event.skipped = true;
+        event.status = if event.step == StepStatus::Missing {
+            "所选 Doc 已完整，跳过（无 STEP 模型）"
+        } else {
+            "所选文件已完整，跳过"
+        }
+        .into();
     }
     Ok(())
 }

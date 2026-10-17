@@ -7,7 +7,7 @@ use std::{
 
 use eframe::egui::{self, Color32, RichText};
 use lcsc_downloader::{
-    config::{self, Settings},
+    config::{self, DownloadFormats, Settings},
     download::{self, DownloadEvent, DownloadRequest, StepStatus},
     input::{decode_text, parse_ids},
 };
@@ -28,6 +28,7 @@ struct Row {
     status: String,
     files: [bool; 2],
     step: StepStatus,
+    formats: DownloadFormats,
     success: bool,
     folder: Option<std::path::PathBuf>,
     detail: String,
@@ -135,6 +136,12 @@ impl DownloaderApp {
                     id: id.clone(),
                     model: "—".into(),
                     status: "等待下载".into(),
+                    formats: self.settings.formats,
+                    step: if self.settings.formats.step {
+                        StepStatus::Pending
+                    } else {
+                        StepStatus::NotSelected
+                    },
                     ..Default::default()
                 });
             }
@@ -151,11 +158,20 @@ impl DownloaderApp {
             self.summary = error.to_string();
             return;
         }
+        if !self.settings.formats.any() {
+            self.summary = "请至少选择一种下载类型".into();
+            return;
+        }
         for row in self.rows.iter_mut().filter(|r| ids.contains(&r.id)) {
             row.status = "等待下载".into();
             row.success = false;
             row.files = [false; 2];
-            row.step = StepStatus::Pending;
+            row.formats = self.settings.formats;
+            row.step = if row.formats.step {
+                StepStatus::Pending
+            } else {
+                StepStatus::NotSelected
+            };
             row.folder = None;
             row.detail.clear();
         }
@@ -169,6 +185,7 @@ impl DownloaderApp {
             ids,
             directory: self.settings.download_directory.clone(),
             parallel: self.settings.parallel,
+            formats: self.settings.formats,
         };
         let cancel = CancellationToken::new();
         self.cancel = Some(cancel.clone());
@@ -216,6 +233,7 @@ impl DownloaderApp {
                         row.status = event.status;
                         row.files = event.files;
                         row.step = event.step;
+                        row.formats = event.formats;
                         row.folder = event.folder;
                         row.success = event.success;
                         if let Some(detail) = event.detail {
@@ -241,11 +259,7 @@ impl DownloaderApp {
                     self.summary = match result {
                         Ok(()) => format!(
                             "处理完成 {}/{} · 成功 {} · 失败{} · 跳过 {}",
-                            self.completed,
-                            self.total,
-                            self.succeeded,
-                            self.failed,
-                            self.skipped
+                            self.completed, self.total, self.succeeded, self.failed, self.skipped
                         ),
                         Err(error) => {
                             self.logs.push_str(&format!("{error}\n"));
@@ -441,6 +455,45 @@ impl DownloaderApp {
                         });
                     });
                     ui.separator();
+                    let previous_formats = self.settings.formats;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("下载类型");
+                        ui.checkbox(&mut self.settings.formats.schematic, "SchDoc 原理图");
+                        ui.checkbox(&mut self.settings.formats.pcb, "PcbDoc 封装");
+                        ui.checkbox(&mut self.settings.formats.step, "STEP 三维模型");
+                        if !self.settings.formats.any() {
+                            ui.colored_label(Color32::from_rgb(185, 28, 28), "请至少选择一项");
+                        }
+                    });
+                    if self.settings.formats != previous_formats {
+                        match config::save(&config::settings_path(), &self.settings) {
+                            Ok(()) => {
+                                // 选择改变后允许成功行补下载其他格式，避免被旧批次的成功标记过滤。 / Reset successful rows after a selection change so previous completion flags cannot filter out newly requested formats.
+                                for row in &mut self.rows {
+                                    row.formats = self.settings.formats;
+                                    row.success = false;
+                                    row.files = [false; 2];
+                                    row.step = if row.formats.step {
+                                        StepStatus::Pending
+                                    } else {
+                                        StepStatus::NotSelected
+                                    };
+                                    row.status = "等待下载".into();
+                                    row.detail.clear();
+                                }
+                                self.completed = 0;
+                                self.total = 0;
+                                self.succeeded = 0;
+                                self.failed = 0;
+                                self.skipped = 0;
+                                self.summary = "下载类型已更新，等待开始".into();
+                            }
+                            Err(error) => {
+                                self.settings.formats = previous_formats;
+                                self.summary = format!("保存下载类型失败：{error:#}");
+                            }
+                        }
+                    }
                     ui.horizontal(|ui| {
                         let path_width = (ui.available_width()
                             - 56.0
@@ -498,7 +551,10 @@ impl DownloaderApp {
                     .iter()
                     .any(|row| !row.success && row.status != "等待下载");
                 if ui
-                    .add_enabled(!busy && failed, action_button("重试失败项", 112.0, false))
+                    .add_enabled(
+                        !busy && failed && self.settings.formats.any(),
+                        action_button("重试失败项", 112.0, false),
+                    )
                     .clicked()
                 {
                     let ids = self
@@ -566,10 +622,18 @@ impl DownloaderApp {
                                     table_cell(ui, widths[1], &row.model, TEXT, false, false)
                                         .on_hover_text(&row.model);
                                     for (column, complete) in row.files.into_iter().enumerate() {
+                                        let selected =
+                                            [row.formats.pcb, row.formats.schematic][column];
                                         table_cell(
                                             ui,
                                             widths[column + 2],
-                                            if complete { "完成" } else { "—" },
+                                            if !selected {
+                                                "未选择"
+                                            } else if complete {
+                                                "完成"
+                                            } else {
+                                                "—"
+                                            },
                                             if complete {
                                                 Color32::from_rgb(22, 128, 61)
                                             } else {
@@ -650,7 +714,10 @@ impl DownloaderApp {
                     "开始下载"
                 };
                 if ui
-                    .add_enabled(!busy, action_button(title, 152.0, true))
+                    .add_enabled(
+                        !busy && self.settings.formats.any(),
+                        action_button(title, 152.0, true),
+                    )
                     .clicked()
                 {
                     match self.add_ids() {
