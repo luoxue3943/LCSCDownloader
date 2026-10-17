@@ -8,7 +8,7 @@ use std::{
 use eframe::egui::{self, Color32, RichText};
 use lcsc_downloader::{
     config::{self, Settings},
-    download::{self, DownloadEvent, DownloadRequest},
+    download::{self, DownloadEvent, DownloadRequest, StepStatus},
     input::{decode_text, parse_ids},
 };
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,7 @@ struct Row {
     model: String,
     status: String,
     files: [bool; 2],
+    step: StepStatus,
     success: bool,
     folder: Option<std::path::PathBuf>,
     detail: String,
@@ -48,6 +49,9 @@ pub struct DownloaderApp {
     cancel: Option<CancellationToken>,
     completed: usize,
     total: usize,
+    succeeded: usize,
+    failed: usize,
+    skipped: usize,
 }
 
 impl DownloaderApp {
@@ -110,6 +114,9 @@ impl DownloaderApp {
             cancel: None,
             completed: 0,
             total: 0,
+            succeeded: 0,
+            failed: 0,
+            skipped: 0,
         }
     }
 
@@ -148,11 +155,15 @@ impl DownloaderApp {
             row.status = "等待下载".into();
             row.success = false;
             row.files = [false; 2];
+            row.step = StepStatus::Pending;
             row.folder = None;
             row.detail.clear();
         }
         self.completed = 0;
         self.total = ids.len();
+        self.succeeded = 0;
+        self.failed = 0;
+        self.skipped = 0;
         self.summary = format!("正在下载 {} 个器件", ids.len());
         let request = DownloadRequest {
             ids,
@@ -204,6 +215,7 @@ impl DownloaderApp {
                         }
                         row.status = event.status;
                         row.files = event.files;
+                        row.step = event.step;
                         row.folder = event.folder;
                         row.success = event.success;
                         if let Some(detail) = event.detail {
@@ -213,6 +225,13 @@ impl DownloaderApp {
                             .push_str(&format!("{}：{} {}\n", row.id, row.status, row.detail));
                         if event.finished {
                             self.completed += 1;
+                            if !event.success {
+                                self.failed += 1;
+                            } else if event.skipped {
+                                self.skipped += 1;
+                            } else {
+                                self.succeeded += 1;
+                            }
                         }
                     }
                 }
@@ -221,14 +240,12 @@ impl DownloaderApp {
                     self.receiver = None;
                     self.summary = match result {
                         Ok(()) => format!(
-                            "本次处理完成 {}/{} · 列表成功 {} · 失败或取消 {}",
+                            "处理完成 {}/{} · 成功 {} · 失败{} · 跳过 {}",
                             self.completed,
                             self.total,
-                            self.rows.iter().filter(|r| r.success).count(),
-                            self.rows
-                                .iter()
-                                .filter(|r| r.status != "等待下载" && !r.success)
-                                .count()
+                            self.succeeded,
+                            self.failed,
+                            self.skipped
                         ),
                         Err(error) => {
                             self.logs.push_str(&format!("{error}\n"));
@@ -432,7 +449,10 @@ impl DownloaderApp {
                             - ui.spacing().item_spacing.x * 3.0)
                             .max(80.0);
                         ui.add_sized([56.0, CONTROL_HEIGHT], egui::Label::new("保存位置"));
-                        let directory = self.settings.download_directory.display().to_string();
+                        let directory =
+                            download::output_directory(&self.settings.download_directory)
+                                .display()
+                                .to_string();
                         ui.add_sized(
                             [path_width, CONTROL_HEIGHT],
                             egui::Label::new(&directory)
@@ -456,7 +476,9 @@ impl DownloaderApp {
                             }
                         }
                         if ui.add(action_button("打开目录", 104.0, false)).clicked()
-                            && let Err(error) = open_folder(&self.settings.download_directory)
+                            && let Err(error) = open_folder(&download::output_directory(
+                                &self.settings.download_directory,
+                            ))
                         {
                             self.summary = error.to_string();
                         }
@@ -511,11 +533,12 @@ impl DownloaderApp {
                     .show(ui, |ui| {
                         let width = ui.available_width();
                         let widths = [
-                            width * 0.14,
-                            width * 0.34,
                             width * 0.12,
-                            width * 0.12,
-                            width * 0.28,
+                            width * 0.29,
+                            width * 0.09,
+                            width * 0.09,
+                            width * 0.11,
+                            width * 0.30,
                         ];
                         ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                         egui::Frame::new()
@@ -523,7 +546,7 @@ impl DownloaderApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     for (heading, width) in
-                                        ["C 编号", "具体型号", "PcbDoc", "SchDoc", "状态"]
+                                        ["C 编号", "具体型号", "PcbDoc", "SchDoc", "STEP", "状态"]
                                             .into_iter()
                                             .zip(widths)
                                     {
@@ -556,6 +579,18 @@ impl DownloaderApp {
                                             false,
                                         );
                                     }
+                                    table_cell(
+                                        ui,
+                                        widths[4],
+                                        row.step.label(),
+                                        match row.step {
+                                            StepStatus::Ready => Color32::from_rgb(22, 128, 61),
+                                            StepStatus::Failed => Color32::from_rgb(185, 28, 28),
+                                            _ => MUTED,
+                                        },
+                                        false,
+                                        false,
+                                    );
                                     let status_color = if row.success {
                                         Color32::from_rgb(22, 128, 61)
                                     } else if !row.detail.is_empty() {
@@ -565,7 +600,7 @@ impl DownloaderApp {
                                     };
                                     let response = table_cell(
                                         ui,
-                                        widths[4],
+                                        widths[5],
                                         &row.status,
                                         status_color,
                                         false,

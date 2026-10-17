@@ -36,6 +36,32 @@ pub enum Segment {
     },
 }
 impl Segment {
+    /// 用起点、经过点与终点恢复圆弧，按经过点所在方向保留大于半圆的扫角。 / Recover an arc from its start, through, and end points, preserving major sweeps through the reference point.
+    pub fn arc_through(start: Point, through: Point, end: Point) -> Result<Self> {
+        let (ux, uy) = (through.x - start.x, through.y - start.y);
+        let (vx, vy) = (end.x - start.x, end.y - start.y);
+        let cross = ux * vy - uy * vx;
+        let scale = ux.hypot(uy) * vx.hypot(vy);
+        ensure!(
+            scale.is_finite() && scale > 0.0 && cross.abs() > scale * 1e-10,
+            "圆弧的三个点重合或共线"
+        );
+        let (u2, v2) = (ux * ux + uy * uy, vx * vx + vy * vy);
+        let center = Point::new(
+            start.x + (u2 * vy - v2 * uy) / (2.0 * cross),
+            start.y + (ux * v2 - vx * u2) / (2.0 * cross),
+        )?;
+        let a = (start.y - center.y).atan2(start.x - center.x);
+        let b = (end.y - center.y).atan2(end.x - center.x);
+        let sweep = (b - a).to_degrees().rem_euclid(360.0);
+        Ok(Self::Arc {
+            start,
+            end,
+            center,
+            sweep: if cross > 0.0 { sweep } else { sweep - 360.0 },
+        })
+    }
+
     /// 取得直线或圆弧的起点。 / Return the starting point of a line or arc.
     pub fn start(&self) -> Point {
         match *self {

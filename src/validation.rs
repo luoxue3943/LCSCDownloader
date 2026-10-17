@@ -207,15 +207,46 @@ pub fn validate_documents(schematic: &[u8], pcb: &[u8], model: &str, id: &str) -
     Ok(())
 }
 
-/// 要求目录恰好包含两份指定 Doc 文件，且全部通过文档校验。 / Require exactly the two named Doc files in the directory and validate both documents.
+/// 校验 STEP 的交换文件边界及必要段，拒绝错误页面和明显截断的数据。 / Validate STEP exchange-file boundaries and required sections, rejecting error pages and visibly truncated data.
+pub fn validate_step(bytes: &[u8]) -> Result<()> {
+    let bytes = bytes
+        .strip_prefix(&[0xef, 0xbb, 0xbf])
+        .unwrap_or(bytes)
+        .trim_ascii();
+    ensure!(
+        bytes.starts_with(b"ISO-10303-21;") && bytes.ends_with(b"END-ISO-10303-21;"),
+        "STEP 文件标识错误或数据不完整"
+    );
+    for token in [b"HEADER;".as_slice(), b"FILE_SCHEMA", b"DATA;", b"ENDSEC;"] {
+        ensure!(
+            bytes.windows(token.len()).any(|part| part == token),
+            "STEP 文件缺少必要的数据段"
+        );
+    }
+    ensure!(
+        bytes
+            .windows(2)
+            .any(|part| part[0] == b'#' && part[1].is_ascii_digit()),
+        "STEP 文件没有模型实体"
+    );
+    Ok(())
+}
+
+/// 校验两份 Doc 及可选 STEP，仅允许对应型号的两到三个输出文件。 / Validate both Doc files and optional STEP, allowing only two or three output files for the expected model.
 pub fn validate_complete(directory: &Path, name: &str, id: &str) -> Result<()> {
     let sch = std::fs::read(directory.join(format!("{name}.SchDoc")))?;
     let pcb = std::fs::read(directory.join(format!("{name}.PcbDoc")))?;
     validate_documents(&sch, &pcb, name, id)?;
+    let step = directory.join(format!("{name}.step"));
+    let has_step = step.exists();
+    if has_step {
+        validate_step(&std::fs::read(&step)?)?;
+    }
     let files: Vec<_> = std::fs::read_dir(directory)?.collect::<std::io::Result<_>>()?;
     ensure!(
-        files.len() == 2 && files.iter().all(|entry| entry.path().is_file()),
-        "输出目录不恰好包含两个 Doc 文件"
+        files.len() == 2 + usize::from(has_step)
+            && files.iter().all(|entry| entry.path().is_file()),
+        "输出目录包含缺失或多余文件"
     );
     Ok(())
 }

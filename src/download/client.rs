@@ -19,22 +19,21 @@ impl Client {
         })
     }
 
-    /// 获取并检查接口 JSON，最多三次尝试网络错误、限流或服务端错误。 / Fetch and check API JSON, allowing up to three attempts for transport, rate-limit, or server errors.
-    async fn json(&self, url: &str) -> Result<Value> {
+    /// 对网络错误、限流及服务端错误最多尝试三次，保留其他 HTTP 错误。 / Retry transport, rate-limit, and server failures up to three times while preserving other HTTP errors.
+    async fn request(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let mut error = None;
         for attempt in 0..3 {
-            match self.http.get(url).send().await {
+            match request
+                .try_clone()
+                .context("无法重建下载请求")?
+                .send()
+                .await
+            {
                 Ok(response) => {
                     if response.status() == 429 || response.status().is_server_error() {
                         error = Some(anyhow::anyhow!("立创接口暂时不可用：{}", response.status()));
                     } else {
-                        let value: Value = response.error_for_status()?.json().await?;
-                        ensure!(
-                            value["success"] != false && value["code"].as_i64().unwrap_or(0) == 0,
-                            "立创接口返回失败：{}",
-                            value["message"]
-                        );
-                        return Ok(value);
+                        return Ok(response.error_for_status()?);
                     }
                 }
                 Err(e) => error = Some(e.into()),
@@ -44,6 +43,48 @@ impl Client {
             }
         }
         Err(error.unwrap_or_else(|| anyhow::anyhow!("立创接口查询失败")))
+    }
+
+    /// 检查业务状态码，避免把接口错误响应当作资源元数据。 / Check the application status to avoid treating API errors as resource metadata.
+    async fn response_json(&self, request: reqwest::RequestBuilder) -> Result<Value> {
+        let value: Value = self.request(request).await?.json().await?;
+        ensure!(
+            value["success"] != false && value["code"].as_i64().unwrap_or(0) == 0,
+            "立创接口返回失败：{}",
+            value["message"]
+        );
+        Ok(value)
+    }
+
+    /// 使用共享超时与重试策略读取资源元数据。 / Read resource metadata using the shared timeout and retry policy.
+    pub(super) async fn json(&self, url: &str) -> Result<Value> {
+        self.response_json(self.http.get(url)).await
+    }
+
+    /// 按官方查询接口提交表单并检查 JSON 业务状态。 / Submit a form to the official lookup API and check its JSON application status.
+    pub(super) async fn post_json(&self, url: &str, form: &[(&str, &str)]) -> Result<Value> {
+        self.response_json(self.http.post(url).form(form)).await
+    }
+
+    /// 分块读取模型并限制总大小，防止无长度响应无限占用内存。 / Read model chunks with a total size limit to bound memory use for responses without a content length.
+    pub(super) async fn bytes(&self, url: &str) -> Result<Vec<u8>> {
+        const MAX_MODEL_BYTES: usize = 64 * 1024 * 1024;
+        let mut response = self.request(self.http.get(url)).await?;
+        ensure!(
+            response
+                .content_length()
+                .is_none_or(|size| size <= MAX_MODEL_BYTES as u64),
+            "STEP 模型超过 64 MiB 大小限制"
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= MAX_MODEL_BYTES,
+                "STEP 模型超过 64 MiB 大小限制"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
     }
 
     /// 校验 C 编号，查询产品接口并返回精确匹配的规范化元数据。 / Validate a C ID, query the product API, and return normalized metadata for its exact match.
@@ -112,6 +153,6 @@ pub(super) fn parse_product(payload: &Value, id: &str) -> Result<Value> {
             .to_owned()
     };
     Ok(
-        json!({"id":id,"model":model,"description":item["description"],"attributes":item["attributes"],"symbol":{"uuid":uuid("symbol","Symbol")},"footprint":{"uuid":uuid("footprint","Footprint")}}),
+        json!({"id":id,"device_uuid":item["uuid"],"model":model,"description":item["description"],"attributes":item["attributes"],"symbol":{"uuid":uuid("symbol","Symbol")},"footprint":{"uuid":uuid("footprint","Footprint")}}),
     )
 }

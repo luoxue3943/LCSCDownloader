@@ -4,6 +4,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::collections::HashMap;
 
+// 源库坐标舍入可能产生亚微米孔偏移，仅在 0.01 mil（0.254 μm）内按居中孔导出。 / Source-coordinate rounding may introduce submicron hole offsets; export centered holes only within 0.01 mil (0.254 μm).
+const HOLE_CENTER_TOLERANCE_MIL: f64 = 0.01;
+
 /// 读取数组或逐行 JSON 数据，并校验资源类型与版本。 / Read arrays or line-delimited JSON and validate the resource type and version.
 pub fn rows(payload: &Value, kind: &str) -> Result<Vec<Vec<Value>>> {
     let data = payload
@@ -291,6 +294,34 @@ pub fn convert(product: &Value, symbol: &Value, footprint: &Value) -> Result<Com
                     width: 1.0,
                 });
             }
+            "CIRCLE" => {
+                let radius = num(row, 4)?;
+                ensure!(radius > 0.0, "圆的半径无效");
+                part.graphics.push(Graphic {
+                    shape: Shape::Ellipse {
+                        center: point(row, 2, 3)?,
+                        rx: radius,
+                        ry: radius,
+                        filled: false,
+                    },
+                    layer: String::new(),
+                    width: 1.0,
+                });
+            }
+            "ARC" => {
+                part.graphics.push(Graphic {
+                    shape: Shape::Path {
+                        segments: vec![Segment::arc_through(
+                            point(row, 2, 3)?,
+                            point(row, 4, 5)?,
+                            point(row, 6, 7)?,
+                        )?],
+                        filled: false,
+                    },
+                    layer: String::new(),
+                    width: 1.0,
+                });
+            }
             "ELLIPSE" => {
                 ensure!(optional_num(row, 6, 0.0) == 0.0, "不支持旋转椭圆");
                 part.graphics.push(Graphic {
@@ -373,8 +404,9 @@ pub fn convert(product: &Value, symbol: &Value, footprint: &Value) -> Result<Com
                 );
                 ensure!(
                     hole == 0.0
-                        || (optional_num(row, 12, 0.0) == 0.0 && optional_num(row, 13, 0.0) == 0.0),
-                    "暂不支持偏心钻孔"
+                        || optional_num(row, 12, 0.0).hypot(optional_num(row, 13, 0.0))
+                            <= HOLE_CENTER_TOLERANCE_MIL,
+                    "钻孔偏移超过 0.01 mil，当前 ASCII 导出尚不支持此偏心钻孔"
                 );
                 let pad_layer = layer(num(row, 4)? as i64)?;
                 ensure!(

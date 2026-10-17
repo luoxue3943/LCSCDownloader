@@ -1,6 +1,6 @@
 # 立创元器件 Doc 下载器
 
-原生 Rust 桌面工具，根据立创 C 编号生成独立的 Altium ASCII 文档。每个器件只输出 SchDoc 和 PcbDoc 两个文件，不下载或输出 STEP、SchLib、PcbLib。资源获取、源数据解析及 Doc 写入由本项目实现，无需 EDA 转换引擎依赖。
+原生 Rust 桌面工具，根据立创 C 编号生成独立的 Altium ASCII 文档，并下载官方 STEP 三维模型。每个器件输出 SchDoc、PcbDoc，以及上游提供的 STEP 文件，不输出 SchLib、PcbLib。资源获取、源数据解析及 Doc 写入由本项目实现，无需 EDA 转换引擎依赖。
 
 ## 使用
 
@@ -20,27 +20,31 @@ cargo run --release --locked
 cargo build --release --locked
 ```
 
-界面支持单个下载、批量编号、TXT/CSV/TSV 导入、去重、失败重试、取消和下载位置记忆。默认使用 Windows“下载”文件夹，配置位于 %LOCALAPPDATA%/LcscDownloader/settings.json。
+界面支持单个下载、批量编号、TXT/CSV/TSV 导入、去重、失败重试、取消和下载位置记忆。默认在 Windows“下载”文件夹下创建 `lcsc_downloads` 总目录；修改保存位置后仍在所选位置下创建这个总目录。配置位于 %LOCALAPPDATA%/LcscDownloader/settings.json。
 
 ```text
-下载目录/
-└── C8734_STM32F103C8T6/
-    ├── STM32F103C8T6.SchDoc
-    └── STM32F103C8T6.PcbDoc
+保存位置/
+└── lcsc_downloads/
+    └── C8734_STM32F103C8T6/
+        ├── STM32F103C8T6.SchDoc
+        ├── STM32F103C8T6.PcbDoc
+        └── STM32F103C8T6.step
 ```
 
-SchDoc 放置器件完整的符号及所有子单元，PcbDoc 放置对应封装及二维图形，可以在 Altium 中编辑或复制到自己的工程。两份文档不包含三维模型，也不自动生成应用电路或布线。
+SchDoc 放置器件完整的符号及所有子单元，PcbDoc 放置对应封装及二维图形，可以在 Altium 中编辑或复制到自己的工程。STEP 按官方原始数据独立保存，不改写模型几何，也不自动嵌入 PcbDoc 或生成应用电路及布线。
+
+STEP 下载流程参考 [JLC3DDownload](https://github.com/Jupiter1028/JLC3DDownload/blob/main/JLC3DDownload.py)：从器件属性取得三维资源 UUID，再解析实际模型文件标识并请求官方模型接口。详情接口报错、没有记录或解析出的文件下载失败时，继续尝试器件精确绑定的 UUID；该 UUID 也可能直接指向有效 STEP，不将元数据接口的 404 等同于模型缺失。程序校验 STEP 文件边界及必要数据段，避免将错误页面保存为模型。界面单列显示 STEP 的完成、无模型或失败状态；上游没有绑定三维模型时仍保留两份 Doc，并明确显示“无模型”。模型请求失败时保留已生成的 Doc，将任务标为失败，重试时复用有效文档并补下 STEP。
 
 ## 转换与校验
 
 - C 编号精确匹配，不用相似器件替代。
 - 读取专业版数组行格式的 SYMBOL 1.x 和 FOOTPRINT 1.x。当前不支持标准版字符串图元或专业版 V3 日志格式，遇到这些格式会明确报错。
 - 保留引脚编号、名称、电气类型、方向和连接端点；多单元器件全部放入 SchDoc。
-- 保留支持的焊盘尺寸、坐标、旋转、孔径、金属化、阻焊及助焊扩展。支持矩形、圆形/椭圆/长圆、八边形焊盘及居中圆孔/长圆孔。
-- 支持常见符号矩形、椭圆、折线、圆弧、文字，以及封装折线、圆弧和单轮廓填充；按源图层映射到铜、丝印、阻焊、助焊及机械层。
-- 尚未支持的自定义焊盘、逐层焊盘堆叠、偏心钻孔、带内孔填充或未知图元会使该器件导出失败，避免静默丢失图元。
+- 保留支持的焊盘尺寸、坐标、旋转、孔径、金属化、阻焊及助焊扩展。支持矩形、圆形/椭圆/长圆、八边形焊盘及居中圆孔/长圆孔。孔偏移向量长度不超过 0.01 mil（0.254 μm）时按居中孔导出，以兼容源库中的微小坐标偏差；超过此容差仍明确报错。
+- 支持常见符号矩形、独立圆形、椭圆、折线、独立三点圆弧、路径圆弧及文字，以及封装折线、圆弧和单轮廓填充；三点圆弧保留经过点确定的方向及大于半圆的扫角，按源图层映射到铜、丝印、阻焊、助焊及机械层。
+- 尚未支持的自定义焊盘、逐层焊盘堆叠、超过容差的偏心钻孔、带内孔填充或未知图元会使该器件导出失败，避免静默丢失图元。
 - 验证文档头、记录数量、父对象索引、子单元数量、引脚/焊盘数量与编号对应关系。文件名使用具体型号，非法字符替换为下划线。
-- 两份文档全部验证通过后整体保存；已有目录只有重新验证通过且恰好包含两个 Doc 才会跳过。需要替换时，旧目录保留在 .lcsc-backups，保存失败尝试回滚。
+- 文档及已下载模型验证通过后整体保存；已有三个有效文件时直接跳过，只有两个 Doc 时重新检查并尝试补齐 STEP。需要替换时，旧目录保留在 `lcsc_downloads/.lcsc-backups`，保存失败尝试回滚；原保存位置下的旧器件目录不会自动移动或删除。
 - 验证失败或取消的中间文件由临时目录自动清理。网络请求有超时和有限重试，默认同时处理两个器件。
 
 结构及数字校验不等同于在 Altium 中检查所有器件的视觉与电气兼容性；使用前应核对自己的器件引脚、焊盘与尺寸。
@@ -51,7 +55,7 @@ SchDoc 放置器件完整的符号及所有子单元，PcbDoc 放置对应封装
 src/
 ├── main.rs              # 桌面入口 / Desktop entry point
 ├── lib.rs               # 核心库入口 / Core library entry point
-├── ui.rs                # 双文件任务列表 / Two-document task UI
+├── ui.rs                # 文档与模型任务列表 / Document and model task UI
 ├── config.rs            # 保存位置记忆 / Download directory settings
 ├── input.rs             # 编号与导入文本处理 / ID parsing and text import
 ├── model.rs             # 二维器件模型 / Format-independent 2D component model
@@ -64,6 +68,7 @@ src/
 └── download/
     ├── mod.rs           # 批量、并发与取消 / Batches, concurrency, and cancellation
     ├── client.rs        # HTTP 查询与资源获取 / HTTP queries and resource fetching
+    ├── step.rs          # 三维资源解析与下载 / 3D resource resolution and download
     └── files.rs         # 目录替换、备份与回滚 / Directory publishing, backup, and rollback
 ```
 

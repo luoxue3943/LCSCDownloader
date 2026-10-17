@@ -1,6 +1,6 @@
 [package]
 name = "lcsc-downloader"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 rust-version = "1.93.0"
 description = "立创元器件批量下载工具"
@@ -9,9 +9,9 @@ publish = false
 [dependencies]
 anyhow = "1.0"
 dirs = "7.0.0"
-eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11", "wayland"] }
 encoding_rs = "0.8"
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = { version = "0.13", features = ["json", "form"] }
 rfd = "0.17.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
